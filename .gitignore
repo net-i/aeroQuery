@@ -1,0 +1,21 @@
+# Python environment
+.venv/
+.venv313/
+__pycache__/
+*.pyc
+
+# Credentials
+.env
+.env.*
+.streamlit/secrets.toml
+
+# Local aviation datasets
+data/raw/
+data/processed/
+
+# Database backups
+*.dump
+*.backup
+
+# Operating system files
+.DS_Store
