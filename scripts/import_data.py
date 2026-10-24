@@ -167,5 +167,102 @@ def inspect_missing_airports():
     ].to_string(index=False))
 
 
+def import_flights():
+     file = project / "data" / "processed" / "flights_sample.csv"
 
-check_flight_airports()
+     flights = pd.read_csv(file)
+
+     #convert missing CSV values to Pythonn
+     flights = flights.astype(object).where(pd.notna(flights), None)
+
+     with psycopg.connect(
+        host=os.getenv("DB_HOST"),
+        port=os.getenv("DB_PORT"),
+        dbname=os.getenv("DB_NAME"),
+        user=os.getenv("DB_USER"),
+        password=os.getenv("DB_PASSWORD")
+    ) as conn:
+
+        with conn.cursor() as cur:
+
+            # match airline codes to their PostgreSQL IDs
+            cur.execute("SELECT airline_code, airline_id FROM airline;")
+            airline_ids = dict(cur.fetchall())
+
+            #now matching airport codes to postgres ids
+             # Match airport codes to their PostgreSQL IDs
+            cur.execute("SELECT iata_code, airport_id FROM airport;")
+            airport_ids = dict(cur.fetchall())
+
+            records = []
+            skipped = 0
+
+
+            for _, row in flights.iterrows():
+
+                airline_id = airline_ids.get(row["AIRLINE_CODE"])
+                origin_id = airport_ids.get(row["ORIGIN"])
+                destination_id = airport_ids.get(row["DEST"])
+
+                # if invalid foreign keys, dont insert records 
+                if None in (airline_id, origin_id, destination_id):
+                    skipped += 1
+                    continue
+
+                # converting kaggle times to readable ones
+                def convert_time(value):
+                    if value is None:
+                        return None
+
+                    time_str = str(int(float(value))).zfill(4)
+                    hour = int(time_str[:2])
+                    minute = int(time_str[2:])
+
+                    if hour == 24 and minute == 0:
+                        return "00:00"
+
+                    if hour > 23 or minute > 59:
+                        return None
+
+                    return f"{hour:02d}:{minute:02d}"
+
+                records.append((
+                    row["FL_DATE"],
+                    int(row["FL_NUMBER"]) if row["FL_NUMBER"] is not None else None,
+                    airline_id,
+                    origin_id,
+                    destination_id,
+                    convert_time(row["CRS_DEP_TIME"]),
+                    convert_time(row["CRS_ARR_TIME"]),
+                    row["DEP_DELAY"],
+                    row["ARR_DELAY"],
+                    bool(row["CANCELLED"]),
+                    bool(row["DIVERTED"]),
+                    row["DISTANCE"]
+                ))
+                #insert all valid records in batches
+
+                cur.executemany(
+                """INSERT INTO flight (
+                    flight_date,
+                    flight_number,
+                    airline_id,
+                    origin_airport_id,
+                    destination_airport_id,
+                    scheduled_departure,
+                    scheduled_arrival,
+                    departure_delay,
+                    arrival_delay,
+                    cancelled,
+                    diverted,
+                    distance_miles)
+                VALUES (
+                    %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s, %s );""",
+                records
+            )
+            print(f"Imported {len(records)} flights!")
+            print(f"Skipped {skipped} flights with missing references.")
+
+#import_flights()
+#check_flight_airports()
