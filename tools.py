@@ -8,6 +8,7 @@ from db import get_readonly_connection
 from sql_guard import validate_sql
 from datetime import date, datetime, time as datetime_time
 from decimal import Decimal
+from metadata import DATA_PROVENANCE, search_metadata
 # database tools to be used by the gemini agent
 
 from db import get_readonly_connection
@@ -202,7 +203,82 @@ def execute_readonly_sql(query: str) -> dict:
         }
         
 
+def get_provenance(table: str = "all") -> dict:
+    """
+    Retrieve the origin, processing history, limitations,
+    record counts and historical coverage of aviation data.
 
+    Args:
+        table: airport, airline, flight, delay, or all.
+
+    Returns:
+        Static dataset provenance and current database statistics.
+    """
+    table = table.strip().lower()
+    #validate requested table
+    if table != "all" and table not in DATA_PROVENANCE:
+        return {
+
+            "success": False,
+            "error": "Unknown table.",
+            "available_tables": list(DATA_PROVENANCE.keys())
+        
+        }
+
+
+    #determine which tables to check
+
+    selected_tables = (
+        list(DATA_PROVENANCE.keys())
+        if table == "all"
+        else [table]
+    )
+
+    results = {}
+    for table_name in selected_tables:
+        #get static provenance
+        provenance = DATA_PROVENANCE[table_name].copy()
+        #retrieve current database record count
+        count_result = execute_readonly_sql(
+            f"SELECT COUNT(*) AS record_count FROM {table_name}"
+        )
+
+
+        if count_result["success"]:
+            provenance["record_count"] = count_result["rows"][0][0]
+        
+        else:
+            provenance["record_count"] = None
+            provenance["count_error"] = count_result["error"]
+
+        #retrieve actual historical context for flight rec
+        if table_name == "flight":
+
+            coverage_result = execute_readonly_sql(
+                """
+                SELECT
+                    MIN(flight_date) AS earliest_date,
+                    MAX(flight_date) AS latest_date
+                FROM flight
+                """
+            )
+            if coverage_result["success"]:
+                dates = coverage_result["rows"][0]
+                provenance["historical_coverage"] = {
+                    "earliest_date": dates[0],
+                    "latest_date": dates[1]
+                }
+            else:
+                provenance["historical_coverage"] = None
+                provenance["coverage_error"] = coverage_result["error"]
+
+
+        results[table_name] = provenance
+
+    return {
+        "success": True,
+        "provenance": results
+    }
 
 
 
