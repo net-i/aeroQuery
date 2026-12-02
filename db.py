@@ -17,7 +17,19 @@ def get_connection():
         password=os.getenv("DB_PASSWORD"),
         connect_timeout=5
     )
+##restircted connection 
+def get_readonly_connection():
+    return psycopg.connect(
+        host=os.getenv("DB_HOST"),
+        port=os.getenv("DB_PORT"),
+        dbname=os.getenv("DB_NAME"),
+        user=os.environ["DB_READONLY_USER"],
+        password=os.environ["DB_READONLY_PASSWORD"],
+        connect_timeout=5
+    )
 
+
+#TESTING
 if __name__ == "__main__":
     try:
         with get_connection() as conn:
