@@ -1,9 +1,26 @@
-#database tools to be used by the gemini agent
+
+
+
+import psycopg
+import time
+
+from db import get_readonly_connection
+from sql_guard import validate_sql
+from datetime import date, datetime, time as datetime_time
+from decimal import Decimal
+# database tools to be used by the gemini agent
 
 from db import get_readonly_connection
 
 # get database tables, colums and data types
-def get_database_schema():
+def get_database_schema() -> dict:
+    """
+    Retrieve the database tables, column names, data types,
+    and nullability information.
+
+    Use this tool to understand the database structure
+    before generating SQL queries.
+    """
     query = """
         SELECT
             table_name,
@@ -44,7 +61,14 @@ def get_database_schema():
                 })
         return schema
 
-def get_database_relationships():
+def get_database_relationships() -> list:
+    """
+    Retrieve primary and foreign key relationships
+    between database tables.
+
+    Use this tool to determine how tables should be
+    joined when answering aviation-related questions.
+    """
     #metadata
     query = """
         SELECT
@@ -93,6 +117,90 @@ def get_database_relationships():
                 })
     return relationships
 
+#turning postgres into json compatible vals
+def serialize_value(value):
+    if isinstance(value,(date, datetime, datetime_time)):
+        return value.isoformat();
+
+    #convert decimal vals into numbers
+
+    if isinstance(value, Decimal):
+        return float(value)
+
+    return value
+
+
+
+
+
+##ACCEPTING SWL QUERY PREVENTING UNAUTHORIZED SQL EXE
+#Overall protecting integrity and getting information
+
+
+def execute_readonly_sql(query: str) -> dict:
+    """
+    Validate and execute a read-only PostgreSQL SELECT query.
+
+    Args:
+        query: A PostgreSQL SELECT statement using
+               authorized database tables and functions.
+
+    Returns:
+        Query results containing columns, rows, row count,
+        truncation status, and execution time, or an error.
+    """
+    #validate sql before connecting to db
+
+    valid, message = validate_sql(query)
+
+    if not valid:
+        return{
+            "success": False,
+            "error": message
+        }
+    #measure exe time
+
+    start_time = time.perf_counter()
+
+    try:
+        with get_readonly_connection() as conn:
+            conn.read_only = True
+            with conn.cursor() as cur:
+                #limiting query time
+                cur.execute("SET LOCAL statement_timeout = '5s';")
+               
+                #restricting 
+                cur.execute("SET LOCAL search_path = pg_catalog, public;")
+
+                #execute validated SQL
+                cur.execute(query)
+
+                columns = [column.name for column in cur.description]
+
+                rows = cur.fetchmany(501)
+
+                truncated = len(rows) > 500
+
+                rows = rows[:500]
+
+            execution_time = (time.perf_counter() - start_time) * 1000
+
+            return {
+                "success": True,
+                "columns": columns,
+                "rows": [
+                [serialize_value(value) for value in row]
+                for row in rows],
+                "row_count": len(rows),
+                "truncated": truncated,
+                "execution_time_ms": round(execution_time, 2)
+            }
+    except psycopg.Error as error:
+        return{
+            "success": False,
+            "error": str(error)
+        }
+        
 
 
 
@@ -105,17 +213,59 @@ def get_database_relationships():
 
 
 
-
-
-
-
+##TESTING
 if __name__ == "__main__":
     import json
 
-    schema = get_database_schema()
+    test_queries = [
 
-    print(json.dumps(schema, indent=4))
+        #count all flights
+        "SELECT COUNT(*) FROM flight;",
 
+        #retrieve airport records
+        "SELECT * FROM airport LIMIT 5;",
+
+        #calculate average arrival delay by airline
+        """
+        SELECT a.name, AVG(f.arrival_delay) AS avg_delay
+        FROM flight f
+        JOIN airline a
+            ON f.airline_id = a.airline_id
+        GROUP BY a.name
+        ORDER BY avg_delay DESC
+        LIMIT 5;
+        """,
+
+        #unauthorized operation
+        "DELETE FROM flight;",
+
+        #unauthorized table
+        "SELECT * FROM flight_staging;",
+
+        #unauthorized table in JOIN
+        "SELECT * FROM flight JOIN flight_staging ON TRUE;",
+
+        #invalid column
+        "SELECT nonexistent_column FROM flight;",
+
+        #test result limit
+        "SELECT * FROM flight LIMIT 600;"
+    ]
+
+    for query in test_queries:
+
+        print("Query:", query.strip())
+
+        result = execute_readonly_sql(query)
+
+       #limit displayed records during testing
+        preview = result.copy()
+
+        if result["success"]:
+            preview["rows"] = result["rows"][:3]
+
+        print(json.dumps(preview, indent=4, default=str))
+        print("-" * 50)
             
 
 
