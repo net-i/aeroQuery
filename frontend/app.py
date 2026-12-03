@@ -1,7 +1,15 @@
 import streamlit as st
 import pandas as pd
 import plotly.express as px
-from db import query
+import sys
+from pathlib import Path
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+load_dotenv(ROOT / '.env')
+
+from frontend_db import query
 from queries import AIRLINE, CAUSES, SCHEMA, STATS, TEMPLATES, TRAFFIC
 
 st.set_page_config(page_title='AeroQuery | Aviation Intelligence', page_icon='✈', layout='wide')
@@ -116,57 +124,87 @@ if page == 'Overview':
     show(fetch(AIRLINE), 'airline', 'avg_arrival_delay', AIRLINE)
 elif page == 'AI Assistant':
     st.subheader('Ask AeroQuery')
-    st.caption('Template-based assistant. Gemini integration is not yet implemented. Select a supported question or enter it in the chat box.')
-    if 'history' not in st.session_state:
-        st.session_state.history = []
+    if demo:
+        st.caption('Report preview supports predefined questions only. Disable preview to use Gemini.')
+    else:
+        st.caption('Ask a question about the historical aviation dataset. Each question is processed independently.')
+    if 'agent_history' not in st.session_state:
+        st.session_state.agent_history = []
     if st.button('Clear conversation'):
-        st.session_state.history = []
+        st.session_state.agent_history = []
     example = st.selectbox('Example questions', list(TEMPLATES))
     selected = st.button('Ask selected question')
     typed = st.chat_input('Ask about aviation operations')
     if selected or typed:
         q = typed if typed else example
-        match = next(
-            (k for k in TEMPLATES if k.lower().rstrip('?') == q.strip().lower().rstrip('?')),
-            None,
-        )
-        st.session_state.history.append((q, match, demo))
-    for i, (q, match, mode) in enumerate(st.session_state.history):
+        with st.spinner('Processing question...'):
+            if demo:
+                match = next(
+                    (k for k in TEMPLATES if k.lower().rstrip('?') == q.strip().lower().rstrip('?')),
+                    None,
+                )
+                result = {'answer': 'This question requires live mode.', 'queries': []}
+                if match:
+                    sql, x, y = TEMPLATES[match]
+                    df = fetch(sql)
+                    if df is not None:
+                        result = {
+                            'answer': 'Results from the Phase 2 report preview.',
+                            'queries': [{
+                                'success': True,
+                                'sql': sql,
+                                'columns': list(df.columns),
+                                'rows': df.values.tolist(),
+                                'row_count': len(df),
+                            }],
+                        }
+            else:
+                try:
+                    from agent import ask_agent_detailed
+                    result = ask_agent_detailed(q)
+                except Exception:
+                    result = {
+                        'answer': 'The agent could not complete the request. Check Gemini configuration, backend dependencies and PostgreSQL connectivity.',
+                        'queries': [],
+                    }
+            st.session_state.agent_history.append((q, result, demo))
+    for i, (q, result, mode) in enumerate(st.session_state.agent_history):
+        if mode != demo:
+            continue
         with st.chat_message('user'):
             st.write(q)
         with st.chat_message('assistant'):
-            if mode != demo:
-                st.caption('Previous question used a different data mode. Ask again to see results.')
-                continue
-            if match is None:
-                st.write('This question is not supported by the current template assistant. Select an example question.')
-                continue
-            sql, x, y = TEMPLATES[match]
-            st.write('Results for the selected analysis:')
-            df = fetch(sql)
-            if df is not None:
-                if demo and sql == AIRLINE:
-                    st.caption('Top five report rows only.')
-                st.dataframe(df, hide_index=True, use_container_width=True)
-                if x and y:
-                    chart = df[[x, y]].copy()
-                    chart[y] = pd.to_numeric(chart[y], errors='coerce')
-                    st.plotly_chart(px.bar(
-                        chart,
-                        x=x,
-                        y=y,
-                        template='plotly_white',
-                    ), key=f'chart{i}', use_container_width=True)
-                with st.expander('SQL and evidence'):
-                    st.code(sql, language='sql')
-                    st.write(f'Returned rows: {len(df)}')
-                    st.caption('Independent verification not implemented.')
-                st.download_button(
-                    'Download CSV',
-                    df.to_csv(index=False),
-                    f'query_{i}.csv',
-                    key=f'csv{i}',
-                )
+            st.write(result.get('answer', 'No response generated.'))
+            if result.get('model'):
+                st.caption(f"Model: {result['model']}")
+            for j, evidence in enumerate(result.get('queries', [])):
+                with st.expander(f'SQL and evidence {j + 1}', expanded=True):
+                    st.code(evidence.get('sql', ''), language='sql')
+                    if not evidence.get('success'):
+                        st.warning('Query failed. No results to display.')
+                        continue
+                    df = pd.DataFrame(evidence.get('rows', []), columns=evidence.get('columns', []))
+                    st.write(f"Returned rows: {evidence.get('row_count', len(df))}")
+                    if evidence.get('execution_time_ms') is not None:
+                        st.caption(f"Execution time: {evidence['execution_time_ms']} ms")
+                    if evidence.get('truncated'):
+                        st.warning('Results were truncated by the backend.')
+                    st.dataframe(df, hide_index=True, use_container_width=True)
+                    if not df.empty:
+                        st.download_button('Download CSV', df.to_csv(index=False),
+                                           f'query_{i}_{j}.csv', key=f'csv{i}_{j}')
+                        if df.columns.is_unique and len(df.columns) > 1:
+                            numeric = list(df.select_dtypes(include='number').columns)
+                            if numeric:
+                                y = st.selectbox('Chart value', numeric, key=f'y{i}_{j}')
+                                x = st.selectbox('Chart category', [c for c in df.columns if c != y], key=f'x{i}_{j}')
+                                st.plotly_chart(px.bar(df, x=x, y=y, template='plotly_white'),
+                                                key=f'chart{i}_{j}', use_container_width=True)
+            if result.get('tool_calls'):
+                with st.expander('Agent tool history'):
+                    st.json(result['tool_calls'])
+            if not mode:
+                st.caption('SQL validation is handled by the backend. Independent result verification is not implemented.')
 elif page == 'Flights':
     c1, c2, c3 = st.columns(3)
     origin = c1.text_input('Origin IATA').strip().upper()
